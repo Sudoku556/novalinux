@@ -11,174 +11,6 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          cat > novade <<'NOVA_EOF'
-          #!/usr/bin/env python3
-          # NovaDE: window manager + panel + app menu
-          import os, select, subprocess, time
-          from Xlib import X, display, protocol
-
-          d = display.Display(); s = d.screen(); root = s.root
-          W, H = s.width_in_pixels, s.height_in_pixels
-          TH, GRIP, PH = 24, 8, 32
-          def color(h): return s.default_colormap.alloc_color(*[int(h[i:i+2],16)*257 for i in (0,2,4)]).pixel
-          BG, BAR, ACC, FG = color('101018'), color('22222e'), color('ff7a1a'), color('ffffff')
-          font = d.open_font('fixed')
-          def gc(fg, bg): return root.create_gc(foreground=fg, background=bg, font=font)
-          txt, txa, fill, hot = gc(FG,BAR), gc(FG,ACC), gc(BAR,BAR), gc(ACC,ACC)
-          WM_DEL, WM_PROTO = d.intern_atom('WM_DELETE_WINDOW'), d.intern_atom('WM_PROTOCOLS')
-          d.set_error_handler(lambda *a: None)
-
-          APPS = [('Terminal','xterm -fa Mono -fs 11'), ('Files','pcmanfm'), ('Editor','mousepad'),
-                  ('Firefox','firefox-esr'), ('Install NovaLinux','xterm -e "sudo NovaSetup; read x"'),
-                  ('Restart','sudo reboot'), ('Shut down','sudo poweroff')]
-          clients = {}   # client id -> dict
-          drag = None
-
-          def win(x,y,w,h,mask,override=1):
-              return root.create_window(x,y,w,h,0,s.root_depth, background_pixel=BAR,
-                                        event_mask=mask, override_redirect=override)
-          root.change_attributes(event_mask=X.SubstructureRedirectMask|X.SubstructureNotifyMask,
-                                 background_pixel=BG)
-          root.clear_area()
-          panel = win(0,H-PH,W,PH,X.ExposureMask|X.ButtonPressMask); panel.map()
-          menu = win(0,H-PH-len(APPS)*28,200,len(APPS)*28,X.ExposureMask|X.ButtonPressMask)
-          menu_open = False
-
-          def title(c):
-              try: n = c.get_wm_name() or 'window'
-              except Exception: n = 'window'
-              if isinstance(n, bytes): n = n.decode('latin-1')
-              return n.encode('ascii','replace').decode()[:40]
-
-          def draw_panel():
-              panel.clear_area()
-              panel.fill_rectangle(hot,0,0,64,PH); panel.image_text(txa,18,20,'Nova')
-              for i,c in enumerate(clients.values()):
-                  panel.image_text(txt,76+i*130,20,('[' + title(c['win'])[:16] + ']'))
-              panel.image_text(txt,W-50,20,time.strftime('%H:%M'))
-
-          def draw_menu():
-              for i,(n,_) in enumerate(APPS): menu.image_text(txt,12,i*28+18,n)
-
-          def draw_frame(c):
-              f, w = c['frame'], c['w']
-              f.clear_area()
-              f.fill_rectangle(hot,0,0,w,3)
-              f.image_text(txt,8,17,title(c['win']))
-              for off,l in ((72,'_'),(48,'O'),(24,'X')): f.image_text(txt,w-off+8,17,l)
-              f.fill_rectangle(hot,w-20,TH+c['h'],20,GRIP)
-
-          def place(c):
-              c['frame'].configure(x=c['x'],y=c['y'],width=c['w'],height=c['h']+TH+GRIP)
-              c['win'].configure(x=0,y=TH,width=c['w'],height=c['h'])
-              draw_frame(c)
-
-          def focus(c):
-              c['frame'].map(); c['frame'].configure(stack_mode=X.Above)
-              c['win'].set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
-              panel.configure(stack_mode=X.Above)
-
-          def manage(w):
-              if w.id in clients: return focus(clients[w.id])
-              g = w.get_geometry()
-              cw, ch = min(max(g.width,240),W), min(max(g.height,120),H-PH-TH-GRIP)
-              n = len(clients) % 6
-              c = dict(win=w, w=cw, h=ch, x=min(40+n*30,W-cw), y=min(30+n*30,H-PH-ch-TH-GRIP), max=None)
-              c['frame'] = win(c['x'],c['y'],cw,ch+TH+GRIP, X.ExposureMask|X.ButtonPressMask|
-                  X.ButtonReleaseMask|X.ButtonMotionMask|X.SubstructureRedirectMask|X.SubstructureNotifyMask)
-              w.change_save_set(X.SetModeInsert)
-              w.configure(border_width=0)
-              w.reparent(c['frame'],0,TH)
-              w.grab_button(1,X.AnyModifier,False,X.ButtonPressMask,X.GrabModeSync,X.GrabModeAsync,X.NONE,X.NONE)
-              w.map(); clients[w.id] = c
-              place(c); focus(c); draw_panel()
-
-          def forget(wid):
-              c = clients.pop(wid, None)
-              if c: c['frame'].destroy(); draw_panel()
-
-          def close(c):
-              w = c['win']
-              if WM_DEL in (w.get_wm_protocols() or []):
-                  w.send_event(protocol.event.ClientMessage(window=w, client_type=WM_PROTO,
-                               data=(32,[WM_DEL,X.CurrentTime,0,0,0])))
-              else: w.kill_client()
-
-          def maximize(c):
-              if c['max']: c['x'],c['y'],c['w'],c['h'] = c['max']; c['max'] = None
-              else:
-                  c['max'] = (c['x'],c['y'],c['w'],c['h'])
-                  c.update(x=0,y=0,w=W,h=H-PH-TH-GRIP)
-              place(c)
-
-          def click(e):
-              global menu_open, drag
-              w = e.window
-              if w.id == panel.id:
-                  if e.event_x < 64:
-                      menu_open = not menu_open
-                      if menu_open: menu.map(); menu.configure(stack_mode=X.Above)
-                      else: menu.unmap()
-                  else:
-                      i = (e.event_x-76)//130
-                      cs = list(clients.values())
-                      if 0 <= i < len(cs): focus(cs[i])
-                  return
-              if w.id == menu.id:
-                  i = e.event_y//28
-                  menu.unmap(); menu_open = False
-                  if i < len(APPS): subprocess.Popen(APPS[i][1], shell=True)
-                  return
-              if w.id in clients:
-                  focus(clients[w.id]); d.allow_events(X.ReplayPointer, X.CurrentTime); return
-              for c in clients.values():
-                  if c['frame'].id == w.id:
-                      focus(c)
-                      x, y = e.event_x, e.event_y
-                      if y < TH and x >= c['w']-24: close(c)
-                      elif y < TH and x >= c['w']-48: maximize(c)
-                      elif y < TH and x >= c['w']-72: c['frame'].unmap()
-                      elif y < TH or y >= TH+c['h']:
-                          drag = (c, y >= TH, e.root_x, e.root_y, c['x'], c['y'], c['w'], c['h'])
-
-          subprocess.Popen('xsetroot -cursor_name left_ptr', shell=True)
-          last = ''
-          while True:
-              while d.pending_events():
-                  e = d.next_event()
-                  t = e.type
-                  if t == X.MapRequest: manage(e.window)
-                  elif t == X.ConfigureRequest:
-                      c = clients.get(e.window.id)
-                      if c:
-                          if e.value_mask & X.CWWidth: c['w'] = max(e.width,120)
-                          if e.value_mask & X.CWHeight: c['h'] = max(e.height,60)
-                          place(c)
-                      else:
-                          e.window.configure(x=e.x,y=e.y,width=e.width,height=e.height,border_width=e.border_width)
-                  elif t == X.DestroyNotify: forget(e.window.id)
-                  elif t == X.UnmapNotify and e.window.id in clients:
-                      w = clients[e.window.id]['win']
-                      w.reparent(root,0,0); forget(e.window.id)
-                  elif t == X.ButtonPress: click(e)
-                  elif t == X.ButtonRelease: drag = None
-                  elif t == X.MotionNotify and drag:
-                      c, size, mx, my, x, y, w, h = drag
-                      dx, dy = e.root_x-mx, e.root_y-my
-                      if size: c['w'], c['h'] = max(w+dx,160), max(h+dy,80)
-                      else: c['x'], c['y'] = x+dx, max(y+dy,0)
-                      place(c)
-                  elif t == X.Expose:
-                      if e.window.id == panel.id: draw_panel()
-                      elif e.window.id == menu.id: draw_menu()
-                      else:
-                          for c in clients.values():
-                              if c['frame'].id == e.window.id: draw_frame(c)
-              now = time.strftime('%H:%M')
-              if now != last: last = now; draw_panel()
-              d.flush()
-              select.select([d],[],[],1)
-          NOVA_EOF
           cat > NovaInstall <<'NOVA_EOF'
           #!/bin/sh
           # NovaInstall: friendly front end to apt (signed Debian repos)
@@ -244,12 +76,25 @@ jobs:
             xserver-xorg xserver-xorg-input-libinput xinit xfonts-base x11-xserver-utils python3-xlib xterm fonts-dejavu \
             pcmanfm mousepad firefox-esr grub-pc-bin grub2-common fdisk e2fsprogs ca-certificates dbus-x11
 
+          # Vale desktop
+          chroot root apt-get install -y --no-install-recommends git cmake gcc libc6-dev make pkg-config \
+            libxcb1-dev libxcb-util-dev libxcb-keysyms1-dev libxcb-icccm4-dev libxcb-ewmh-dev libcairo2-dev \
+            python3-tk python3-cairosvg xdotool xwallpaper scrot x11-utils
+          chroot root git clone --depth 1 https://github.com/Sudoku556/vale /opt/vale
+          chroot root cmake -S /opt/vale -B /opt/vale/build -DCMAKE_INSTALL_PREFIX=/usr -DVALE_SHARE_DIR=/usr/share/vale
+          chroot root cmake --build /opt/vale/build
+          install -m755 root/opt/vale/build/wm/vwin root/usr/bin/vwin
+          install -m755 root/opt/vale/packaging/vale-session root/usr/bin/vale-session
+          install -Dm644 root/opt/vale/packaging/vale.desktop root/usr/share/xsessions/vale.desktop
+          for d in launcher panel settings splash wallpaper welcome; do
+            mkdir -p root/usr/share/vale/$d
+            cp -r root/opt/vale/$d/. root/usr/share/vale/$d/
+          done
           make -C linux modules_install INSTALL_MOD_PATH="$PWD/root/usr"
           cp linux/arch/x86/boot/bzImage root/boot/vmlinuz-$KVER
           cp linux/.config root/boot/config-$KVER
           chroot root update-initramfs -c -k $KVER
 
-          install -m755 novade root/usr/local/bin/novade
           install -m755 NovaInstall NovaSetup root/usr/local/sbin/
           ln -s ../sbin/NovaInstall root/usr/local/bin/NovaInstall
 
@@ -259,7 +104,8 @@ jobs:
           echo novalinux > root/etc/hostname
           echo '127.0.1.1 novalinux' >> root/etc/hosts
           sed -i 's/^PRETTY_NAME=.*/PRETTY_NAME="NovaLinux 0.2"/' root/usr/lib/os-release
-          echo 'exec novade' > root/home/nova/.xinitrc
+          echo 'exec vale-session' > root/home/nova/.xinitrc
+          ln -s /usr/share/vale root/home/nova/vale
           echo '[ "$(tty)" = /dev/tty1 ] && exec startx' > root/home/nova/.profile
           chroot root chown -R nova:nova /home/nova
           mkdir -p root/etc/systemd/system/getty@tty1.service.d
