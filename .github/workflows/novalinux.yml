@@ -7,6 +7,7 @@ jobs:
     container: ubuntu:22.04
     steps:
       - name: Build from source
+        shell: bash
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential git bc bison flex libssl-dev libelf-dev cpio grub-pc-bin grub-common xorriso mtools
@@ -98,6 +99,38 @@ jobs:
           echo "Done."
           EOF
           chmod +x fs/usr/bin/NovaInstall
+
+          cat > fs/usr/sbin/NovaSetup <<'EOF'
+          #!/bin/sh
+          set -e
+          T=${1:-/dev/sda}
+          [ -b "$T" ] || { echo "No disk at $T"; exit 1; }
+          if grep -q 'root=' /proc/cmdline; then echo "Run this from the live CD"; exit 1; fi
+          printf 'ERASE everything on %s? type yes: ' "$T"
+          read a
+          [ "$a" = yes ] || exit 1
+          NovaInstall extlinux syslinux-common e2fsprogs
+          printf 'o\nn\np\n1\n\n\na\n1\nw\n' | fdisk "$T"
+          sleep 2
+          mkfs.ext4 -F -O '^64bit' "${T}1"
+          mkdir -p /mnt /cd
+          mount "${T}1" /mnt
+          mount -t iso9660 /dev/sr0 /cd
+          cp -a /bin /sbin /lib /lib64 /usr /etc /root /var /init /mnt/
+          mkdir -p /mnt/boot /mnt/proc /mnt/sys /mnt/dev /mnt/tmp
+          cp /cd/boot/vmlinuz /mnt/boot/
+          cat > /mnt/boot/extlinux.conf <<CONF
+          DEFAULT nova
+          LABEL nova
+            LINUX /boot/vmlinuz
+            APPEND root=/dev/sda1 rw init=/init quiet
+          CONF
+          extlinux --install /mnt/boot
+          dd if=/usr/lib/syslinux/mbr/mbr.bin of="$T" bs=440 count=1 conv=notrunc
+          umount /cd /mnt
+          echo "Installed. Power off, remove the CD, boot from hard disk."
+          EOF
+          chmod +x fs/usr/sbin/NovaSetup
 
           mkdir -p fs/usr/share/udhcpc
           cat > fs/usr/share/udhcpc/default.script <<'EOF'
