@@ -4,160 +4,280 @@ on: workflow_dispatch
 jobs:
   iso:
     runs-on: ubuntu-latest
-    container: ubuntu:22.04
+    container:
+      image: debian:bookworm
+      options: --privileged
     steps:
-      - name: Build from source
+      - name: Build
         shell: bash
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential git bc bison flex libssl-dev libelf-dev cpio grub-pc-bin grub-common xorriso mtools
+          cat > novade <<'NOVA_EOF'
+          #!/usr/bin/env python3
+          # NovaDE: window manager + panel + app menu
+          import os, select, subprocess, time
+          from Xlib import X, display, protocol
 
-          git clone --depth 1 -b linux-5.15.y https://github.com/gregkh/linux
-          make -C linux x86_64_defconfig
-          make -C linux -j"$(nproc)" bzImage
+          d = display.Display(); s = d.screen(); root = s.root
+          W, H = s.width_in_pixels, s.height_in_pixels
+          TH, GRIP, PH = 24, 8, 32
+          def color(h): return s.default_colormap.alloc_color(*[int(h[i:i+2],16)*257 for i in (0,2,4)]).pixel
+          BG, BAR, ACC, FG = color('101018'), color('22222e'), color('ff7a1a'), color('ffffff')
+          font = d.open_font('fixed')
+          def gc(fg, bg): return root.create_gc(foreground=fg, background=bg, font=font)
+          txt, txa, fill, hot = gc(FG,BAR), gc(FG,ACC), gc(BAR,BAR), gc(ACC,ACC)
+          WM_DEL, WM_PROTO = d.intern_atom('WM_DELETE_WINDOW'), d.intern_atom('WM_PROTOCOLS')
+          d.set_error_handler(lambda *a: None)
 
-          git clone --depth 1 -b 1_36_stable https://github.com/mirror/busybox
-          make -C busybox defconfig
-          sed -i 's/.*CONFIG_STATIC[ =].*/CONFIG_STATIC=y/' busybox/.config
-          make -C busybox -j"$(nproc)"
+          APPS = [('Terminal','xterm -fa Mono -fs 11'), ('Files','pcmanfm'), ('Editor','mousepad'),
+                  ('Firefox','firefox-esr'), ('Install NovaLinux','xterm -e "sudo NovaSetup; read x"'),
+                  ('Restart','sudo reboot'), ('Shut down','sudo poweroff')]
+          clients = {}   # client id -> dict
+          drag = None
 
-          mkdir -p fs/{usr/bin,usr/sbin,usr/lib,usr/lib64,proc,sys,dev,etc,root,tmp,var}
-          for d in bin sbin lib lib64; do ln -s usr/$d fs/$d; done
-          cp busybox/busybox fs/bin/
-          cat > fs/init <<'EOF'
-          #!/bin/busybox sh
-          /bin/busybox --install -s
-          mount -t proc proc /proc
-          mount -t sysfs sys /sys
-          mount -t devtmpfs dev /dev
-          hostname novalinux
-          ifconfig lo up
-          ifconfig eth0 up && udhcpc -i eth0 -n -q
-          clear
-          echo "Welcome to NovaLinux 0.1"
-          export HOME=/root PS1='nova:\w# '
-          cd /root
-          exec setsid cttyhack sh
-          EOF
-          chmod +x fs/init
+          def win(x,y,w,h,mask,override=1):
+              return root.create_window(x,y,w,h,0,s.root_depth, background_pixel=BAR,
+                                        event_mask=mask, override_redirect=override)
+          root.change_attributes(event_mask=X.SubstructureRedirectMask|X.SubstructureNotifyMask,
+                                 background_pixel=BG)
+          root.clear_area()
+          panel = win(0,H-PH,W,PH,X.ExposureMask|X.ButtonPressMask); panel.map()
+          menu = win(0,H-PH-len(APPS)*28,200,len(APPS)*28,X.ExposureMask|X.ButtonPressMask)
+          menu_open = False
 
-          cat > fs/usr/bin/NovaInstall <<'EOF'
+          def title(c):
+              try: n = c.get_wm_name() or 'window'
+              except Exception: n = 'window'
+              if isinstance(n, bytes): n = n.decode('latin-1')
+              return n.encode('ascii','replace').decode()[:40]
+
+          def draw_panel():
+              panel.clear_area()
+              panel.fill_rectangle(hot,0,0,64,PH); panel.image_text(txa,18,20,'Nova')
+              for i,c in enumerate(clients.values()):
+                  panel.image_text(txt,76+i*130,20,('[' + title(c['win'])[:16] + ']'))
+              panel.image_text(txt,W-50,20,time.strftime('%H:%M'))
+
+          def draw_menu():
+              for i,(n,_) in enumerate(APPS): menu.image_text(txt,12,i*28+18,n)
+
+          def draw_frame(c):
+              f, w = c['frame'], c['w']
+              f.clear_area()
+              f.fill_rectangle(hot,0,0,w,3)
+              f.image_text(txt,8,17,title(c['win']))
+              for off,l in ((72,'_'),(48,'O'),(24,'X')): f.image_text(txt,w-off+8,17,l)
+              f.fill_rectangle(hot,w-20,TH+c['h'],20,GRIP)
+
+          def place(c):
+              c['frame'].configure(x=c['x'],y=c['y'],width=c['w'],height=c['h']+TH+GRIP)
+              c['win'].configure(x=0,y=TH,width=c['w'],height=c['h'])
+              draw_frame(c)
+
+          def focus(c):
+              c['frame'].map(); c['frame'].configure(stack_mode=X.Above)
+              c['win'].set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+              panel.configure(stack_mode=X.Above)
+
+          def manage(w):
+              if w.id in clients: return focus(clients[w.id])
+              g = w.get_geometry()
+              cw, ch = min(max(g.width,240),W), min(max(g.height,120),H-PH-TH-GRIP)
+              n = len(clients) % 6
+              c = dict(win=w, w=cw, h=ch, x=min(40+n*30,W-cw), y=min(30+n*30,H-PH-ch-TH-GRIP), max=None)
+              c['frame'] = win(c['x'],c['y'],cw,ch+TH+GRIP, X.ExposureMask|X.ButtonPressMask|
+                  X.ButtonReleaseMask|X.ButtonMotionMask|X.SubstructureRedirectMask|X.SubstructureNotifyMask)
+              w.change_save_set(X.SetModeInsert)
+              w.configure(border_width=0)
+              w.reparent(c['frame'],0,TH)
+              w.grab_button(1,X.AnyModifier,False,X.ButtonPressMask,X.GrabModeSync,X.GrabModeAsync,X.NONE,X.NONE)
+              w.map(); clients[w.id] = c
+              place(c); focus(c); draw_panel()
+
+          def forget(wid):
+              c = clients.pop(wid, None)
+              if c: c['frame'].destroy(); draw_panel()
+
+          def close(c):
+              w = c['win']
+              if WM_DEL in (w.get_wm_protocols() or []):
+                  w.send_event(protocol.event.ClientMessage(window=w, client_type=WM_PROTO,
+                               data=(32,[WM_DEL,X.CurrentTime,0,0,0])))
+              else: w.kill_client()
+
+          def maximize(c):
+              if c['max']: c['x'],c['y'],c['w'],c['h'] = c['max']; c['max'] = None
+              else:
+                  c['max'] = (c['x'],c['y'],c['w'],c['h'])
+                  c.update(x=0,y=0,w=W,h=H-PH-TH-GRIP)
+              place(c)
+
+          def click(e):
+              global menu_open, drag
+              w = e.window
+              if w.id == panel.id:
+                  if e.event_x < 64:
+                      menu_open = not menu_open
+                      if menu_open: menu.map(); menu.configure(stack_mode=X.Above)
+                      else: menu.unmap()
+                  else:
+                      i = (e.event_x-76)//130
+                      cs = list(clients.values())
+                      if 0 <= i < len(cs): focus(cs[i])
+                  return
+              if w.id == menu.id:
+                  i = e.event_y//28
+                  menu.unmap(); menu_open = False
+                  if i < len(APPS): subprocess.Popen(APPS[i][1], shell=True)
+                  return
+              if w.id in clients:
+                  focus(clients[w.id]); d.allow_events(X.ReplayPointer, X.CurrentTime); return
+              for c in clients.values():
+                  if c['frame'].id == w.id:
+                      focus(c)
+                      x, y = e.event_x, e.event_y
+                      if y < TH and x >= c['w']-24: close(c)
+                      elif y < TH and x >= c['w']-48: maximize(c)
+                      elif y < TH and x >= c['w']-72: c['frame'].unmap()
+                      elif y < TH or y >= TH+c['h']:
+                          drag = (c, y >= TH, e.root_x, e.root_y, c['x'], c['y'], c['w'], c['h'])
+
+          subprocess.Popen('xsetroot -cursor_name left_ptr', shell=True)
+          last = ''
+          while True:
+              while d.pending_events():
+                  e = d.next_event()
+                  t = e.type
+                  if t == X.MapRequest: manage(e.window)
+                  elif t == X.ConfigureRequest:
+                      c = clients.get(e.window.id)
+                      if c:
+                          if e.value_mask & X.CWWidth: c['w'] = max(e.width,120)
+                          if e.value_mask & X.CWHeight: c['h'] = max(e.height,60)
+                          place(c)
+                      else:
+                          e.window.configure(x=e.x,y=e.y,width=e.width,height=e.height,border_width=e.border_width)
+                  elif t == X.DestroyNotify: forget(e.window.id)
+                  elif t == X.UnmapNotify and e.window.id in clients:
+                      w = clients[e.window.id]['win']
+                      w.reparent(root,0,0); forget(e.window.id)
+                  elif t == X.ButtonPress: click(e)
+                  elif t == X.ButtonRelease: drag = None
+                  elif t == X.MotionNotify and drag:
+                      c, size, mx, my, x, y, w, h = drag
+                      dx, dy = e.root_x-mx, e.root_y-my
+                      if size: c['w'], c['h'] = max(w+dx,160), max(h+dy,80)
+                      else: c['x'], c['y'] = x+dx, max(y+dy,0)
+                      place(c)
+                  elif t == X.Expose:
+                      if e.window.id == panel.id: draw_panel()
+                      elif e.window.id == menu.id: draw_menu()
+                      else:
+                          for c in clients.values():
+                              if c['frame'].id == e.window.id: draw_frame(c)
+              now = time.strftime('%H:%M')
+              if now != last: last = now; draw_panel()
+              d.flush()
+              select.select([d],[],[],1)
+          NOVA_EOF
+          cat > NovaInstall <<'NOVA_EOF'
           #!/bin/sh
-          set -e
-          [ $# -gt 0 ] || { echo "usage: NovaInstall <package>..."; exit 1; }
-          M=http://deb.debian.org/debian
-          D=/var/nova
-          mkdir -p $D
-          touch $D/installed
-          if [ ! -s $D/Packages ]; then
-            echo "Fetching package list..."
-            wget -O $D/P.xz $M/dists/stable/main/binary-amd64/Packages.xz
-            xzcat $D/P.xz > $D/Packages
-            rm $D/P.xz
-          fi
-          awk -v want="$*" '
-            FNR==NR { have[$1]=1; next }
-            {
-              n=split($0,L,"\n"); p=""; d=""; f=""; h=""; v=""
-              for(i=1;i<=n;i++){
-                k=L[i]; sub(/:.*/,"",k); x=L[i]; sub(/^[^:]*: /,"",x)
-                if(k=="Package")p=x
-                else if(k=="Depends"||k=="Pre-Depends")d=d (d?", ":"") x
-                else if(k=="Filename")f=x
-                else if(k=="SHA256")h=x
-                else if(k=="Provides")v=x
-              }
-              file[p]=f; sha[p]=h; dep[p]=d
-              m=split(v,V,", ")
-              for(i=1;i<=m;i++){ sub(/ .*/,"",V[i]); if(!(V[i] in prov))prov[V[i]]=p }
-            }
-            function real(a){ sub(/^ */,"",a); sub(/[ :(].*/,"",a); if(a in file)return a; return prov[a] }
-            END {
-              t=split(want,Q," ")
-              for(i=1;i<=t;i++){ q=real(Q[i]); if(q==""){print "Not found: " Q[i] > "/dev/stderr"; exit 1}; Q[i]=q }
-              for(i=1;i<=t;i++){
-                p=Q[i]
-                if((p in seen)||(p in have))continue
-                seen[p]=1
-                print p, file[p], sha[p]
-                m=split(dep[p],G,", ")
-                for(j=1;j<=m;j++){
-                  c=split(G[j],A,"|")
-                  for(a=1;a<=c;a++){ r=real(A[a]); if(r!=""){Q[++t]=r; break} }
-                }
-              }
-            }' $D/installed FS='\n' RS= $D/Packages > $D/queue
-          while read -r name path sum; do
-            echo "Installing $name"
-            wget -q -O $D/pkg.deb "$M/$path"
-            echo "$sum  $D/pkg.deb" | sha256sum -c - >/dev/null
-            ar p $D/pkg.deb data.tar.xz > $D/data.tar.xz
-            tar -xJf $D/data.tar.xz -C /
-            echo "$name" >> $D/installed
-          done < $D/queue
-          rm -f $D/pkg.deb $D/data.tar.xz
-          echo "Done."
-          EOF
-          chmod +x fs/usr/bin/NovaInstall
-
-          cat > fs/usr/sbin/NovaSetup <<'EOF'
+          # NovaInstall: friendly front end to apt (signed Debian repos)
+          [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+          case "$1" in
+            "") echo "usage: NovaInstall <pkg>... | remove <pkg> | search <word> | update"; exit 1 ;;
+            remove) shift; exec apt-get remove "$@" ;;
+            search) shift; exec apt-cache search "$@" ;;
+            update) apt-get update && exec apt-get upgrade ;;
+            *) apt-get update && exec apt-get install "$@" ;;
+          esac
+          NOVA_EOF
+          cat > NovaSetup <<'NOVA_EOF'
           #!/bin/sh
           set -e
           T=${1:-/dev/sda}
+          SRC=/run/live/rootfs/filesystem.squashfs
+          [ -d $SRC ] || { echo "Run from the live CD"; exit 1; }
           [ -b "$T" ] || { echo "No disk at $T"; exit 1; }
-          if grep -q 'root=' /proc/cmdline; then echo "Run this from the live CD"; exit 1; fi
-          printf 'ERASE everything on %s? type yes: ' "$T"
-          read a
-          [ "$a" = yes ] || exit 1
-          NovaInstall extlinux syslinux-common e2fsprogs
-          printf 'o\nn\np\n1\n\n\na\n1\nw\n' | fdisk "$T"
+          printf 'ERASE everything on %s? type yes: ' "$T"; read a; [ "$a" = yes ] || exit 1
+          echo 'label: dos
+          ,,L,*' | sfdisk "$T"
           sleep 2
-          mkfs.ext4 -F -O '^64bit' "${T}1"
-          mkdir -p /mnt /cd
+          mkfs.ext4 -F "${T}1"
           mount "${T}1" /mnt
-          mount -t iso9660 /dev/sr0 /cd
-          cp -a /bin /sbin /lib /lib64 /usr /etc /root /var /init /mnt/
-          mkdir -p /mnt/boot /mnt/proc /mnt/sys /mnt/dev /mnt/tmp
-          cp /cd/boot/vmlinuz /mnt/boot/
-          cat > /mnt/boot/extlinux.conf <<CONF
-          DEFAULT nova
-          LABEL nova
-            LINUX /boot/vmlinuz
-            APPEND root=/dev/sda1 rw init=/init quiet
-          CONF
-          extlinux --install /mnt/boot
-          dd if=/usr/lib/syslinux/mbr/mbr.bin of="$T" bs=440 count=1 conv=notrunc
-          umount /cd /mnt
-          echo "Installed. Power off, remove the CD, boot from hard disk."
-          EOF
-          chmod +x fs/usr/sbin/NovaSetup
+          echo "Copying system, be patient..."
+          cp -a $SRC/. /mnt/
+          K=$(uname -r)
+          cp /run/live/medium/live/vmlinuz /mnt/boot/vmlinuz-$K
+          U=$(blkid -s UUID -o value "${T}1")
+          echo "UUID=$U / ext4 errors=remount-ro 0 1" > /mnt/etc/fstab
+          grub-install --target=i386-pc --boot-directory=/mnt/boot "$T"
+          printf 'set timeout=2\nmenuentry "NovaLinux" {\n linux /boot/vmlinuz-%s root=UUID=%s ro quiet\n initrd /boot/initrd.img-%s\n}\n' $K $U $K > /mnt/boot/grub/grub.cfg
+          echo "Choose your password:"
+          until chroot /mnt passwd nova; do :; done
+          rm /mnt/etc/sudoers.d/nova
+          umount /mnt
+          echo "Done. Power off, remove the CD, boot from hard disk."
+          NOVA_EOF
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y build-essential git bc bison flex libssl-dev libelf-dev cpio kmod rsync debootstrap squashfs-tools xorriso mtools grub-pc-bin grub-efi-amd64-bin grub-common
 
-          mkdir -p fs/usr/share/udhcpc
-          cat > fs/usr/share/udhcpc/default.script <<'EOF'
-          #!/bin/sh
-          case "$1" in
-            bound|renew)
-              ifconfig $interface $ip netmask $subnet
-              for r in $router; do route add default gw $r; done
-              : > /etc/resolv.conf
-              for n in $dns; do echo "nameserver $n" >> /etc/resolv.conf; done ;;
-          esac
-          EOF
-          chmod +x fs/usr/share/udhcpc/default.script
+          git clone --depth 1 -b linux-5.15.y https://github.com/gregkh/linux
+          cd linux
+          make x86_64_defconfig
+          for o in SQUASHFS SQUASHFS_XZ OVERLAY_FS BLK_DEV_LOOP DRM DRM_BOCHS DRM_FBDEV_EMULATION FRAMEBUFFER_CONSOLE TMPFS_POSIX_ACL; do scripts/config -e $o; done
+          scripts/config --set-str LOCALVERSION -nova -d DEBUG_INFO
+          make olddefconfig
+          make -j"$(nproc)" bzImage modules
+          KVER=$(make -s kernelrelease)
+          cd ..
 
-          mkdir -p iso/boot/grub
-          cp linux/arch/x86/boot/bzImage iso/boot/vmlinuz
-          (cd fs && find . | cpio -o -H newc | gzip) > iso/boot/initrd.gz
-          cat > iso/boot/grub/grub.cfg <<'EOF'
-          set timeout=3
-          menuentry "NovaLinux" {
-            linux /boot/vmlinuz quiet
-            initrd /boot/initrd.gz
-          }
-          EOF
+          debootstrap bookworm root http://deb.debian.org/debian
+          echo 'exit 101' > root/usr/sbin/policy-rc.d; chmod +x root/usr/sbin/policy-rc.d
+          cp /etc/resolv.conf root/etc/resolv.conf
+          mount --bind /dev root/dev; mount --bind /dev/pts root/dev/pts
+          mount -t proc proc root/proc; mount -t sysfs sys root/sys
+          echo 'deb http://security.debian.org/debian-security bookworm-security main' >> root/etc/apt/sources.list
+          chroot root apt-get update
+          chroot root apt-get -y upgrade
+          chroot root apt-get install -y --no-install-recommends systemd-sysv initramfs-tools live-boot sudo network-manager \
+            xserver-xorg xserver-xorg-input-libinput xinit xfonts-base x11-xserver-utils python3-xlib xterm fonts-dejavu \
+            pcmanfm mousepad firefox-esr grub-pc-bin grub2-common fdisk e2fsprogs ca-certificates dbus-x11
+
+          make -C linux modules_install INSTALL_MOD_PATH="$PWD/root/usr"
+          cp linux/arch/x86/boot/bzImage root/boot/vmlinuz-$KVER
+          cp linux/.config root/boot/config-$KVER
+          chroot root update-initramfs -c -k $KVER
+
+          install -m755 novade root/usr/local/bin/novade
+          install -m755 NovaInstall NovaSetup root/usr/local/sbin/
+          ln -s ../sbin/NovaInstall root/usr/local/bin/NovaInstall
+
+          chroot root useradd -m -s /bin/bash -G sudo nova
+          echo 'nova:nova' | chroot root chpasswd
+          echo 'nova ALL=(ALL) NOPASSWD: ALL' > root/etc/sudoers.d/nova
+          echo novalinux > root/etc/hostname
+          echo '127.0.1.1 novalinux' >> root/etc/hosts
+          sed -i 's/^PRETTY_NAME=.*/PRETTY_NAME="NovaLinux 0.2"/' root/usr/lib/os-release
+          echo 'exec novade' > root/home/nova/.xinitrc
+          echo '[ "$(tty)" = /dev/tty1 ] && exec startx' > root/home/nova/.profile
+          chroot root chown -R nova:nova /home/nova
+          mkdir -p root/etc/systemd/system/getty@tty1.service.d
+          printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin nova --noclear %%I $TERM\n' > root/etc/systemd/system/getty@tty1.service.d/auto.conf
+
+          chroot root apt-get clean
+          rm root/usr/sbin/policy-rc.d
+          umount root/dev/pts root/dev root/proc root/sys
+          mkdir -p iso/live iso/boot/grub
+          cp root/boot/vmlinuz-$KVER iso/live/vmlinuz
+          cp root/boot/initrd.img-$KVER iso/live/initrd
+          mksquashfs root iso/live/filesystem.squashfs -comp xz
+          printf 'set timeout=3\nmenuentry "NovaLinux" {\n linux /live/vmlinuz boot=live quiet\n initrd /live/initrd\n}\n' > iso/boot/grub/grub.cfg
           grub-mkrescue -o NovaLinux.iso iso
+
 
       - uses: actions/upload-artifact@v4
         with:
           name: NovaLinux
           path: NovaLinux.iso
+          compression-level: 0
