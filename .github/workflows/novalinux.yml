@@ -1,0 +1,130 @@
+name: Build NovaLinux
+on: workflow_dispatch
+
+jobs:
+  iso:
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - name: Build from source
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential git bc bison flex libssl-dev libelf-dev cpio grub-pc-bin grub-common xorriso mtools
+
+          git clone --depth 1 -b linux-5.15.y https://github.com/gregkh/linux
+          make -C linux x86_64_defconfig
+          make -C linux -j"$(nproc)" bzImage
+
+          git clone --depth 1 -b 1_36_stable https://github.com/mirror/busybox
+          make -C busybox defconfig
+          sed -i 's/.*CONFIG_STATIC[ =].*/CONFIG_STATIC=y/' busybox/.config
+          make -C busybox -j"$(nproc)"
+
+          mkdir -p fs/{usr/bin,usr/sbin,usr/lib,usr/lib64,proc,sys,dev,etc,root,tmp,var}
+          for d in bin sbin lib lib64; do ln -s usr/$d fs/$d; done
+          cp busybox/busybox fs/bin/
+          cat > fs/init <<'EOF'
+          #!/bin/busybox sh
+          /bin/busybox --install -s
+          mount -t proc proc /proc
+          mount -t sysfs sys /sys
+          mount -t devtmpfs dev /dev
+          hostname novalinux
+          ifconfig lo up
+          ifconfig eth0 up && udhcpc -i eth0 -n -q
+          clear
+          echo "Welcome to NovaLinux 0.1"
+          export HOME=/root PS1='nova:\w# '
+          cd /root
+          exec setsid cttyhack sh
+          EOF
+          chmod +x fs/init
+
+          cat > fs/usr/bin/NovaInstall <<'EOF'
+          #!/bin/sh
+          set -e
+          [ $# -gt 0 ] || { echo "usage: NovaInstall <package>..."; exit 1; }
+          M=http://deb.debian.org/debian
+          D=/var/nova
+          mkdir -p $D
+          touch $D/installed
+          if [ ! -s $D/Packages ]; then
+            echo "Fetching package list..."
+            wget -O $D/P.xz $M/dists/stable/main/binary-amd64/Packages.xz
+            xzcat $D/P.xz > $D/Packages
+            rm $D/P.xz
+          fi
+          awk -v want="$*" '
+            FNR==NR { have[$1]=1; next }
+            {
+              n=split($0,L,"\n"); p=""; d=""; f=""; h=""; v=""
+              for(i=1;i<=n;i++){
+                k=L[i]; sub(/:.*/,"",k); x=L[i]; sub(/^[^:]*: /,"",x)
+                if(k=="Package")p=x
+                else if(k=="Depends"||k=="Pre-Depends")d=d (d?", ":"") x
+                else if(k=="Filename")f=x
+                else if(k=="SHA256")h=x
+                else if(k=="Provides")v=x
+              }
+              file[p]=f; sha[p]=h; dep[p]=d
+              m=split(v,V,", ")
+              for(i=1;i<=m;i++){ sub(/ .*/,"",V[i]); if(!(V[i] in prov))prov[V[i]]=p }
+            }
+            function real(a){ sub(/^ */,"",a); sub(/[ :(].*/,"",a); if(a in file)return a; return prov[a] }
+            END {
+              t=split(want,Q," ")
+              for(i=1;i<=t;i++){ q=real(Q[i]); if(q==""){print "Not found: " Q[i] > "/dev/stderr"; exit 1}; Q[i]=q }
+              for(i=1;i<=t;i++){
+                p=Q[i]
+                if((p in seen)||(p in have))continue
+                seen[p]=1
+                print p, file[p], sha[p]
+                m=split(dep[p],G,", ")
+                for(j=1;j<=m;j++){
+                  c=split(G[j],A,"|")
+                  for(a=1;a<=c;a++){ r=real(A[a]); if(r!=""){Q[++t]=r; break} }
+                }
+              }
+            }' $D/installed FS='\n' RS= $D/Packages > $D/queue
+          while read -r name path sum; do
+            echo "Installing $name"
+            wget -q -O $D/pkg.deb "$M/$path"
+            echo "$sum  $D/pkg.deb" | sha256sum -c - >/dev/null
+            ar p $D/pkg.deb data.tar.xz > $D/data.tar.xz
+            tar -xJf $D/data.tar.xz -C /
+            echo "$name" >> $D/installed
+          done < $D/queue
+          rm -f $D/pkg.deb $D/data.tar.xz
+          echo "Done."
+          EOF
+          chmod +x fs/usr/bin/NovaInstall
+
+          mkdir -p fs/usr/share/udhcpc
+          cat > fs/usr/share/udhcpc/default.script <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            bound|renew)
+              ifconfig $interface $ip netmask $subnet
+              for r in $router; do route add default gw $r; done
+              : > /etc/resolv.conf
+              for n in $dns; do echo "nameserver $n" >> /etc/resolv.conf; done ;;
+          esac
+          EOF
+          chmod +x fs/usr/share/udhcpc/default.script
+
+          mkdir -p iso/boot/grub
+          cp linux/arch/x86/boot/bzImage iso/boot/vmlinuz
+          (cd fs && find . | cpio -o -H newc | gzip) > iso/boot/initrd.gz
+          cat > iso/boot/grub/grub.cfg <<'EOF'
+          set timeout=3
+          menuentry "NovaLinux" {
+            linux /boot/vmlinuz quiet
+            initrd /boot/initrd.gz
+          }
+          EOF
+          grub-mkrescue -o NovaLinux.iso iso
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NovaLinux
+          path: NovaLinux.iso
